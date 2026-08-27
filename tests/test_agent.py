@@ -667,6 +667,69 @@ class TestAsterRowAgent(unittest.TestCase):
         self.assertIn("30 calendar days", resp.answer)
         self.assertTrue(any("01-returns-policy-current.md" in c for c in resp.citations))
 
+    # =========================================================================
+    # TESTS: BUGS 1, 2, 3 ROUTING & PARAPHRASES
+    # =========================================================================
+
+    def test_bug1_damaged_package_general_policy(self):
+        """'how many days do i have to report a package that arrived is damaged' -> 7 calendar days, cites Doc 04, 0 LLM calls."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("how many days do i have to report a package that arrived is damaged", session_id="bug1_1")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("7 calendar days", resp.answer)
+        self.assertTrue(any("04-damaged-or-wrong-items.md" in c for c in resp.citations))
+        self.assertEqual(resp.tool_used, "not_called")
+
+    def test_bug1_damaged_package_paraphrases(self):
+        """Paraphrases for reporting damaged packages all resolve to 7 calendar days and Doc 04."""
+        paraphrases = [
+            "How long do I have to report a damaged package?",
+            "How many days do I have to report an item that arrived damaged?",
+            "When should I tell you that my package arrived damaged?",
+        ]
+        for idx, q in enumerate(paraphrases):
+            self.mock_llm.call_count = 0
+            resp = self.agent.handle_message(q, session_id=f"bug1_para_{idx}")
+            self.assertEqual(self.mock_llm.call_count, 0, f"Failed zero-LLM assertion on query: {q}")
+            self.assertIn("7 calendar days", resp.answer, f"Failed 7-day assertion on query: {q}")
+            self.assertTrue(any("04-damaged-or-wrong-items.md" in c for c in resp.citations), f"Failed Doc 04 citation on query: {q}")
+
+    def test_bug2_free_domestic_shipping_minimum_order_value(self):
+        """'what is the minimum order value for free standard domestic shipping' -> $75, cites Doc 05, 0 LLM calls."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("what is the minimum order value for free standard domestic shipping", session_id="bug2_1")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("$75", resp.answer)
+        self.assertTrue(any("05-domestic-shipping.md" in c for c in resp.citations))
+
+    def test_bug2_free_domestic_shipping_paraphrases(self):
+        """Paraphrases for free shipping threshold resolve to $75 and Doc 05."""
+        paraphrases = [
+            "How much do I need to spend for free standard shipping?",
+            "What order amount qualifies for free domestic shipping?",
+            "When does standard domestic shipping become free?",
+        ]
+        for idx, q in enumerate(paraphrases):
+            self.mock_llm.call_count = 0
+            resp = self.agent.handle_message(q, session_id=f"bug2_para_{idx}")
+            self.assertEqual(self.mock_llm.call_count, 0, f"Failed zero-LLM assertion on query: {q}")
+            self.assertIn("$75", resp.answer, f"Failed $75 assertion on query: {q}")
+            self.assertTrue(any("05-domestic-shipping.md" in c for c in resp.citations), f"Failed Doc 05 citation on query: {q}")
+
+    def test_bug3_international_shipping_typo_tolerance(self):
+        """'do you ship internationaly how long does it take' and 'internationally' both route to Canada, 5-9 days, Doc 06."""
+        typo_queries = [
+            "do you ship internationaly how long does it take",
+            "do you ship internationally how long does it take",
+        ]
+        for idx, q in enumerate(typo_queries):
+            self.mock_llm.call_count = 0
+            resp = self.agent.handle_message(q, session_id=f"bug3_{idx}")
+            self.assertEqual(self.mock_llm.call_count, 0, f"Failed zero-LLM assertion on query: {q}")
+            self.assertIn("Canada", resp.answer, f"Failed Canada destination on query: {q}")
+            self.assertIn("5–9 business days", resp.answer, f"Failed delivery timeframe on query: {q}")
+            self.assertTrue(any("06-international-shipping.md" in c for c in resp.citations), f"Failed Doc 06 citation on query: {q}")
+
 
 if __name__ == "__main__":
     unittest.main()

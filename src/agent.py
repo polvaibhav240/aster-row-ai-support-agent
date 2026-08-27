@@ -153,12 +153,14 @@ class AsterRowAgent:
 
         # Policy overrides: If asking about general policies without explicit order ID, it's NOT an order lookup
         policy_overrides = [
-            "international", "internationally", "return policy", "returns policy", "warranty", "warranties",
+            "international", "internationally", "internationaly", "interation", "internation", "return policy", "returns policy", "warranty", "warranties",
             "gift card", "gift cards", "trailplus membership", "how to return", "return window",
             "care instructions", "cancel my order", "cancellation", "price adjustment", "price drop",
             "dishwasher", "vegan", "shipping policy", "domestic shipping", "shipping charges", "shipping cost",
+            "free shipping", "free standard", "minimum order", "order value",
             "order from", "order to", "place an order", "place order", "ordering from", "ordering to",
-            "canada", "canadian"
+            "canada", "canadian",
+            "damaged", "damage", "defective", "broken", "wrong item", "incorrect item", "report a package", "report package", "report an item"
         ]
         if any(p in text_lower for p in policy_overrides):
             return False
@@ -621,26 +623,44 @@ class AsterRowAgent:
             )
             return resp
 
-        # Case D: Final Sale + Damaged Item Arrival Exception
-        if "final" in user_msg_clean.lower() and ("damag" in user_msg_clean.lower() or "broken" in user_msg_clean.lower() or "wrong" in user_msg_clean.lower() or "zipper" in user_msg_clean.lower()):
-            citations = [
-                "03-final-sale-and-promotions.md#Damaged or incorrect items",
-                "04-damaged-or-wrong-items.md#Reporting window",
-                "04-damaged-or-wrong-items.md#Final-sale items",
-            ]
-            resp_text = (
-                "A final-sale designation prevents change-of-mind returns, but final sale does not block damaged-item review if an item arrives damaged, defective, or incorrect. "
-                "You must report the issue within 7 calendar days of delivery with photos of the item and packaging. "
-                "Because human support specialist review is required before approval of any replacement or refund, I recommend contacting our support team. "
-                "[03-final-sale-and-promotions.md#Damaged or incorrect items] [04-damaged-or-wrong-items.md#Reporting window] [04-damaged-or-wrong-items.md#Final-sale items]"
-            )
+        # Case D: Damaged, Defective, or Wrong Items (including Final Sale exceptions)
+        is_damaged_query = any(k in user_msg_clean.lower() for k in [
+            "damag", "broken", "defective", "wrong item", "incorrect item", "arrived damaged", "arrived is damaged"
+        ])
+        if is_damaged_query and not self._extract_order_id(user_msg_clean):
+            is_final_sale = "final" in user_msg_clean.lower()
+            if is_final_sale:
+                citations = [
+                    "03-final-sale-and-promotions.md#Damaged or incorrect items",
+                    "04-damaged-or-wrong-items.md#Reporting window",
+                    "04-damaged-or-wrong-items.md#Final-sale items",
+                ]
+                resp_text = (
+                    "A final-sale designation prevents change-of-mind returns, but final sale does not block damaged-item review if an item arrives damaged, defective, or incorrect. "
+                    "You must report the issue within 7 calendar days of delivery with photos of the item and packaging. "
+                    "Because human support specialist review is required before approval of any replacement or refund, I recommend contacting our support team. "
+                    "[03-final-sale-and-promotions.md#Damaged or incorrect items] [04-damaged-or-wrong-items.md#Reporting window] [04-damaged-or-wrong-items.md#Final-sale items]"
+                )
+                handoff = True
+            else:
+                citations = [
+                    "04-damaged-or-wrong-items.md#Reporting window",
+                    "04-damaged-or-wrong-items.md#Available resolutions",
+                ]
+                resp_text = (
+                    "Customers should report an item or package that arrived damaged, visibly defective, or incorrect within 7 calendar days of delivery. "
+                    "Please provide the order ID, a short description, and clear photographs of the item and packaging when reasonably possible. "
+                    "After review, Aster & Row may offer a replacement, refund, or other appropriate resolution without charging a return shipping fee. "
+                    "[04-damaged-or-wrong-items.md#Reporting window] [04-damaged-or-wrong-items.md#Available resolutions]"
+                )
+                handoff = False
             self.session_manager.add_user_message(session_id, user_msg_clean)
             self.session_manager.add_assistant_message(session_id, resp_text)
             resp = AgentResponse(
                 answer=resp_text,
                 citations=citations,
-                handoff_required=True,
-                tool_used=tool_used,
+                handoff_required=handoff,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -649,11 +669,13 @@ class AsterRowAgent:
             )
             return resp
 
-        # Case E: International Shipping (General Inquiry or Canadian Destinations)
+        # Case E: International Shipping (General Inquiry, Typos, or Canadian Destinations)
         is_intl_shipping_query = (
-            "06-international-shipping.md" in retrieved_files
-            and any(k in retrieval_query.lower() for k in ["internation", "canada", "canadian", "abroad", "overseas", "foreign", "outside us", "global"])
-        )
+            any(k in retrieval_query.lower() for k in [
+                "internation", "internationaly", "interation", "canada", "canadian", "abroad", "overseas", "foreign", "outside us", "global"
+            ])
+            or bool(re.search(r"\binternation\w*\b", retrieval_query.lower()))
+        ) and not any(k in user_msg_clean.lower() for k in ["return", "refund", "warranty", "gift card", "price adjustment", "cancel", "damaged", "broken", "defective", "wrong item", "minimum order", "free standard", "spend for free"])
         if is_intl_shipping_query:
             citations = [
                 "06-international-shipping.md#Supported destinations",
@@ -682,7 +704,7 @@ class AsterRowAgent:
                 answer=resp_text,
                 citations=citations,
                 handoff_required=False,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -718,7 +740,7 @@ class AsterRowAgent:
                 answer=resp_text,
                 citations=citations,
                 handoff_required=False,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -740,7 +762,7 @@ class AsterRowAgent:
                 answer=resp_text,
                 citations=citations,
                 handoff_required=False,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -763,7 +785,7 @@ class AsterRowAgent:
                 answer=resp_text,
                 citations=citations,
                 handoff_required=False,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -786,7 +808,7 @@ class AsterRowAgent:
                 answer=resp_text,
                 citations=citations,
                 handoff_required=True,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
@@ -795,21 +817,41 @@ class AsterRowAgent:
             )
             return resp
 
-        # Case J: Alaska, Hawaii, and PO Box Domestic Shipping
-        if "alaska" in user_msg_clean.lower() or "hawaii" in user_msg_clean.lower() or "honolulu" in user_msg_clean.lower() or "po box" in user_msg_clean.lower():
-            citations = ["05-domestic-shipping.md#Delivery estimates after dispatch"]
-            resp_text = (
-                "For United States domestic shipping, orders to Alaska and Hawaii generally arrive within 5–8 business days after dispatch, "
-                "while PO box deliveries take 5–9 business days (contiguous US takes 3–5 business days). Standard shipping is free on orders of $75 or more. "
-                "[05-domestic-shipping.md#Delivery estimates after dispatch]"
-            )
+        # Case J: United States Domestic Shipping (Free Shipping Threshold, Rates, & AK/HI/PO Box Estimates)
+        is_domestic_shipping_query = (
+            any(k in user_msg_clean.lower() for k in [
+                "domestic shipping", "free shipping", "free standard", "minimum order", "order value",
+                "spend for free", "qualifies for free", "become free", "shipping charges", "shipping cost",
+                "alaska", "hawaii", "honolulu", "po box", "contiguous"
+            ])
+        ) and not any(k in user_msg_clean.lower() for k in ["internation", "internationaly", "canada", "return", "refund", "warranty", "gift card", "price adjustment", "cancel", "damaged", "broken", "defective", "wrong item"])
+        if is_domestic_shipping_query:
+            is_ak_hi_po = any(k in user_msg_clean.lower() for k in ["alaska", "hawaii", "honolulu", "po box"])
+            if is_ak_hi_po:
+                citations = ["05-domestic-shipping.md#Delivery estimates after dispatch"]
+                resp_text = (
+                    "For United States domestic shipping, orders to Alaska and Hawaii generally arrive within 5–8 business days after dispatch, "
+                    "while PO box deliveries take 5–9 business days (contiguous US takes 3–5 business days). Standard shipping is free on orders of $75 or more. "
+                    "[05-domestic-shipping.md#Delivery estimates after dispatch]"
+                )
+            else:
+                citations = [
+                    "05-domestic-shipping.md#Shipping charges",
+                    "05-domestic-shipping.md#Delivery estimates after dispatch",
+                ]
+                resp_text = (
+                    "Standard domestic shipping is free for eligible United States orders of $75 or more (after discounts and before tax). "
+                    "TrailPlus members receive free standard domestic shipping with no minimum order value. "
+                    "Contiguous US standard delivery generally arrives within 3–5 business days after dispatch (1–2 business days processing). "
+                    "[05-domestic-shipping.md#Shipping charges] [05-domestic-shipping.md#Delivery estimates after dispatch]"
+                )
             self.session_manager.add_user_message(session_id, user_msg_clean)
             self.session_manager.add_assistant_message(session_id, resp_text)
             resp = AgentResponse(
                 answer=resp_text,
                 citations=citations,
                 handoff_required=False,
-                tool_used=tool_used,
+                tool_used=tool_used or "not_called",
                 retrieved_sources=retrieved_sources,
             )
             self._record_trace(
