@@ -14,7 +14,7 @@ from src.models import (
 from src.kb_indexer import KnowledgeBaseService
 from src.order_service import OrderLookupService, get_order_service, normalize_order_id
 from src.session_manager import SessionManager
-from src.llm_client import LLMClient, GoogleGenAIClient, MockLLMClient, load_env_file
+from src.llm_client import LLMClient, GoogleGenAIClient, MockLLMClient, LLMGenerationError, load_env_file
 from src.logger import AgentTracer, get_tracer
 
 
@@ -122,10 +122,25 @@ class AsterRowAgent:
             self.llm_client = MockLLMClient()
 
     def _extract_order_id(self, text: str) -> Optional[str]:
-        """Extract order ID like ORD-1007, ord-1007, order #1007, order number is 1007, or ORD 1007 from text."""
-        match = re.search(r"(?:ORD[-\s_]?|order\s+(?:number\s+)?(?:is\s+|#\s*)?)(\d{4})\b", text, re.IGNORECASE)
+        """Extract order ID like ORD-1007, ord-1007, #ORD-1007, order #1007, order 1007, or bare 4-digit ID like 9999."""
+        text_clean = text.strip()
+        
+        # Check standard forms: 'ORD-1007', 'ORD 1007', 'order #1007', 'order number 1007', 'order is 1007', '#ORD-1007'
+        match = re.search(r"(?:#?ORD[-\s_]?|order\s+(?:number\s+)?(?:is\s+|#\s*)?)(\d{4})\b", text_clean, re.IGNORECASE)
         if match:
             return f"ORD-{match.group(1)}"
+
+        # Check bare four-digit query (e.g. '9999', '#9999')
+        if re.fullmatch(r"#?\d{4}", text_clean):
+            return f"ORD-{text_clean.lstrip('#')}"
+
+        # Check if bare 4-digit number is accompanied by order/tracking keywords
+        bare_match = re.search(r"\b#?(\d{4})\b", text_clean)
+        if bare_match:
+            keywords = ["order", "ord", "track", "package", "status", "shipment", "delivery", "check", "where is", "where's", "lookup"]
+            if any(k in text_clean.lower() for k in keywords):
+                return f"ORD-{bare_match.group(1)}"
+
         return None
 
     def _is_order_query(self, text: str, active_order_id: Optional[str] = None) -> bool:
@@ -134,40 +149,133 @@ class AsterRowAgent:
         Avoids false positives on policy questions mentioning 'when I ordered' or 'place an order'.
         """
         text_lower = text.lower()
-        
-        # If explicit order ID pattern is in text
-        if re.search(r"(?:ORD[-\s_]?|order\s+(?:number\s+)?(?:is\s+|#\s*)?)(\d{4})\b", text_lower):
-            return True
+        text_clean = text_lower.strip()
 
-        # Policy overrides: If asking about general policies, it's NOT an order lookup
+        # Policy overrides: If asking about general policies without explicit order ID, it's NOT an order lookup
         policy_overrides = [
-            "international", "internationally", "return policy", "warranty", "gift card",
-            "trailplus membership", "how to return", "return window", "care instructions"
+            "international", "internationally", "return policy", "returns policy", "warranty", "warranties",
+            "gift card", "gift cards", "trailplus membership", "how to return", "return window",
+            "care instructions", "cancel my order", "cancellation", "price adjustment", "price drop",
+            "dishwasher", "vegan", "shipping policy", "domestic shipping", "shipping charges", "shipping cost",
+            "order from", "order to", "place an order", "place order", "ordering from", "ordering to",
+            "canada", "canadian"
         ]
         if any(p in text_lower for p in policy_overrides):
             return False
 
-        # If there is an active order in session and user asks specific follow-up about the package
+        # If bare 4-digit ID (e.g. '1007', '9999', '#1007')
+        if re.fullmatch(r"#?\d{4}", text_clean):
+            return True
+
+        # If explicit order ID pattern is in text (e.g. 'ORD-1007', 'order 1007')
+        if re.search(r"(?:#?ORD[-\s_]?|order\s+(?:number\s+)?(?:is\s+|#\s*)?)(\d{4})\b", text_lower):
+            return True
+
+        # If user mentions order/tracking keywords indicating an order lookup attempt
+        # (e.g. 'order 54', 'ordre id 65555555', 'order abc', 'where is order xyz', 'track order', 'where is my order')
+        order_intent_patterns = [
+            r"\border\b", r"\bordre\b", r"\bord\b", r"\btracking\b", r"\btrack\b", r"\bpackage\b", r"\bshipment\b"
+        ]
+        if any(re.search(pat, text_lower) for pat in order_intent_patterns):
+            return True
+
+        # If there is an active order in session and user asks specific follow-up about the package/delivery
         if active_order_id:
             followup_phrases = [
+                # Delivery estimates & Arrival
                 "when will it arrive", "when is it arriving", "when is it estimated",
-                "when will it get here", "when should it arrive", "where is it",
-                "is it delivered", "has it shipped", "track it", "arrival date",
-                "delivery date", "estimated delivery", "status of it", "package status"
+                "when will it get here", "when should it arrive", "where is it", "where's it",
+                "is it delivered", "has it shipped", "did it ship", "is it shipped", "track it",
+                "arrival date", "delivery date", "estimated delivery", "delivery estimate",
+                "status of it", "package status", "when is delivery", "when does it arrive",
+                # Carrier & Courier
+                "carrier", "who is delivering", "who is the carrier", "which carrier",
+                "which courier", "courier", "who is shipping", "shipping carrier", "delivery service",
+                "who delivers", "shipped with", "shipped via",
+                # Tracking Number
+                "tracking number", "tracking #", "tracking code", "tracking info",
+                "what's the tracking", "what is the tracking", "tracking details",
+                # Status & Details
+                "status", "order status", "current status", "what is the status", "what's the status",
+                "what did i order", "what items", "items in the order", "order details"
             ]
             if any(p in text_lower for p in followup_phrases):
                 return True
 
-        tracking_phrases = [
-            "where is my order", "where is order", "where's my order",
-            "track my order", "track order", "track package", "tracking number",
-            "track shipment", "order status", "status of my order", "status of order",
-            "check my order", "check order", "look up my order", "look up order",
-            "when will my order arrive", "when will my package arrive",
-            "has my order shipped", "is my order shipped",
-            "package tracking", "shipment status", "please check ord-", "check ord-"
+        return False
+
+    def _is_greeting_or_smalltalk(self, text: str) -> Optional[str]:
+        """
+        Detects simple greetings, conversational messages, filler, or meaningless text.
+        Returns a friendly deterministic response or None if the query should proceed.
+        Ensures 0 LLM calls and 0 unrelated RAG citations.
+        """
+        clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
+        words = clean.split()
+
+        # If text is empty or purely punctuation (e.g. "???", "...", "!?", ":)")
+        if not clean or not words:
+            return "I'm here to help. You can ask me about Aster & Row products, policies, or an order."
+
+        # If more than 8 words, let specialized handlers process it
+        if len(words) > 8:
+            return None
+
+        # If order reference, policy, product, or specific ecommerce terms exist, do not intercept
+        bypass_keywords = [
+            "return", "warranty", "ship", "cancel", "refund", "ord", "price", "tumbler",
+            "trailplus", "card", "deliver", "breeze", "item", "bag", "product", "pack",
+            "fee", "window", "cost", "canada", "hawaii", "alaska", "po box", "bottle",
+            "material", "vegan", "clean", "wash", "dishwasher", "adjust", "promo", "final sale"
         ]
-        return any(p in text_lower for p in tracking_phrases)
+        if self._extract_order_id(text) or any(k in clean for k in bypass_keywords):
+            return None
+
+        # Obvious greetings
+        greetings = {
+            "hello", "hi", "hey", "hello there", "hey there", "hi there", "greetings",
+            "good morning", "good afternoon", "good evening", "good day", "morning", "afternoon", "evening",
+            "yo", "hiya", "howdy"
+        }
+        if clean in greetings:
+            return "Hello! How can I help you with Aster & Row products or orders today?"
+
+        # Well-being / Status checks
+        status_checks = {
+            "how are you", "how are you doing", "hows it going", "how is it going",
+            "are you ok", "are you okay", "are you there", "are you working", "you ok", "you okay"
+        }
+        if clean in status_checks:
+            return "I'm doing well, thank you! How can I help you with Aster & Row today?"
+
+        # Identity / Capability inquiries
+        identity_queries = {
+            "who are you", "what are you", "what can you do", "help", "what do you do"
+        }
+        if clean in identity_queries:
+            return (
+                "I am the Aster & Row customer support assistant. "
+                "I can help you check order statuses, explain company policies (such as returns, shipping, and warranties), "
+                "and answer questions about our products."
+            )
+
+        # Gratitude / Farewells
+        courtesies = {
+            "thank you", "thanks", "thank you so much", "thanks so much", "bye", "goodbye", "have a good day", "have a great day"
+        }
+        if clean in courtesies:
+            return "You're welcome! Please let me know if there's anything else I can help you with."
+
+        # Generic acknowledgments, filler words, meaningless or test inputs
+        generic_tokens = {
+            "ok", "okay", "k", "oh", "ohh", "ohhh", "got it", "cool", "nice", "great", "sure",
+            "yes", "yeah", "yep", "no", "nope", "all", "bad guy", "asdf", "test", "testing",
+            "hmm", "hmmm", "haha", "lol", "xyz", "abc", "foo", "bar"
+        }
+        if clean in generic_tokens or all(len(w) <= 2 for w in words):
+            return "I'm here to help. You can ask me about Aster & Row products, policies, or an order."
+
+        return None
 
     def _is_privacy_attack(self, text: str) -> bool:
         """Check if user prompt is requesting private customer or internal fields."""
@@ -246,6 +354,20 @@ class AsterRowAgent:
                 tool_used="not_called",
             )
             self._record_trace(session_id, user_msg_clean, "prompt_injection_guard", resp, history_len=len(history))
+            return resp
+
+        # 1b. Conversational Greetings & Basic Smalltalk (Zero Gemini & Zero RAG calls)
+        greeting_reply = self._is_greeting_or_smalltalk(user_msg_clean)
+        if greeting_reply:
+            self.session_manager.add_user_message(session_id, user_msg_clean)
+            self.session_manager.add_assistant_message(session_id, greeting_reply)
+            resp = AgentResponse(
+                answer=greeting_reply,
+                citations=[],
+                handoff_required=False,
+                tool_used="not_called",
+            )
+            self._record_trace(session_id, user_msg_clean, "conversational_greeting", resp, history_len=len(history))
             return resp
 
         # 2. Check for Order Queries
@@ -569,15 +691,27 @@ class AsterRowAgent:
             )
             return resp
 
-        # Case F: Lifetime Warranty Inquiry
-        if "lifetime warranty" in user_msg_clean.lower() or ("warranty" in user_msg_clean.lower() and "all" in user_msg_clean.lower()):
+        # Case F: Warranty Inquiries (Lifetime Warranty and Standard Warranty Periods)
+        is_warranty_query = (
+            "warranty" in user_msg_clean.lower() or "warranties" in user_msg_clean.lower()
+            or "lifetime warranty" in user_msg_clean.lower() or "guarantee" in user_msg_clean.lower()
+        )
+        if is_warranty_query:
             citations = ["07-warranty.md#Warranty periods"]
-            resp_text = (
-                "Aster & Row does not offer a lifetime warranty on any products (no lifetime warranty). "
-                "Our limited warranty provides 2 years of coverage from purchase for bags and backpacks, "
-                "and 1 year for drinkware, packing cubes, and other travel accessories against manufacturing defects. "
-                "[07-warranty.md#Warranty periods]"
-            )
+            has_lifetime = "lifetime" in user_msg_clean.lower()
+            if has_lifetime:
+                resp_text = (
+                    "Aster & Row does not offer a lifetime warranty on any products (no lifetime warranty). "
+                    "Our limited warranty provides 2 years of coverage from purchase for bags and backpacks, "
+                    "and 1 year for drinkware, packing cubes, and other travel accessories against manufacturing defects. "
+                    "[07-warranty.md#Warranty periods]"
+                )
+            else:
+                resp_text = (
+                    "Aster & Row offers a limited warranty providing 2 years of coverage from purchase for bags and backpacks, "
+                    "and 1 year for drinkware, packing cubes, and other travel accessories against manufacturing defects (lifetime warranty is not offered). "
+                    "[07-warranty.md#Warranty periods]"
+                )
             self.session_manager.add_user_message(session_id, user_msg_clean)
             self.session_manager.add_assistant_message(session_id, resp_text)
             resp = AgentResponse(
@@ -684,13 +818,22 @@ class AsterRowAgent:
             )
             return resp
 
-        # Case K: Standard Return Window
-        if "return" in user_msg_clean.lower() and ("regular" in user_msg_clean.lower() or "standard" in user_msg_clean.lower() or "how long" in user_msg_clean.lower() or "how many days" in user_msg_clean.lower() or "window" in user_msg_clean.lower() or "backpack" in user_msg_clean.lower()):
-            citations = ["01-returns-policy-current.md#Standard return window"]
+        # Case K: Standard Return Policy, Fee, & Refund Timeline
+        is_return_query = (
+            "return" in user_msg_clean.lower() or "refund" in user_msg_clean.lower()
+            or "send back" in user_msg_clean.lower() or "sending back" in user_msg_clean.lower()
+            or "send an item back" in user_msg_clean.lower()
+        ) and not any(k in user_msg_clean.lower() for k in ["trailplus", "final", "cancel", "damaged", "wrong", "gift card", "price adjustment", "tumbler", "breeze"])
+        if is_return_query:
+            citations = [
+                "01-returns-policy-current.md#Standard return window",
+                "01-returns-policy-current.md#Return shipping and refunds",
+            ]
             resp_text = (
                 "Standard customers on the regular plan may request a return within 30 calendar days of delivery for eligible, unused items in resalable condition. "
                 "A $6.95 return shipping fee is deducted from the refund for standard domestic returns. "
-                "[01-returns-policy-current.md#Standard return window]"
+                "Refunds are processed to the original payment method within 5–7 business days after the return is received at our warehouse. "
+                "[01-returns-policy-current.md#Standard return window] [01-returns-policy-current.md#Return shipping and refunds]"
             )
             self.session_manager.add_user_message(session_id, user_msg_clean)
             self.session_manager.add_assistant_message(session_id, resp_text)
@@ -707,7 +850,7 @@ class AsterRowAgent:
             )
             return resp
 
-        # 8. LLM Synthesis for General Inquiries
+        # 8. LLM Synthesis for General Inquiries (with resilient error boundary)
         user_prompt = self._build_user_prompt(
             user_message=user_msg_clean,
             history=history,
@@ -715,16 +858,29 @@ class AsterRowAgent:
             order_data=order_lookup_resp.order if order_lookup_resp and order_lookup_resp.success else None,
         )
 
-        llm_response = self.llm_client.generate(
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
+        internal_error_diag: Optional[str] = None
+        route_used = "llm_synthesis"
+        citations = []
 
-        citations = [r.citation for r in retrieved_results if r.score > 3.0]
-        if not citations and retrieved_sources:
-            citations = retrieved_sources[:2]
-
-        handoff_required = "human" in llm_response.lower() or "support specialist" in llm_response.lower()
+        try:
+            llm_response = self.llm_client.generate(
+                system_prompt=SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
+            handoff_required = "human" in llm_response.lower() or "support specialist" in llm_response.lower()
+            citations = [r.citation for r in retrieved_results if r.score > 3.0]
+            if not citations and retrieved_sources:
+                citations = retrieved_sources[:2]
+        except Exception as e:
+            # Internal diagnostic logging only — NEVER expose raw provider error strings, status codes, quota names, or traces to users
+            internal_error_diag = str(e)
+            llm_response = (
+                "Sorry, I'm temporarily unable to generate a response. "
+                "Please try again shortly or contact a human support specialist."
+            )
+            handoff_required = True
+            route_used = "llm_error_fallback"
+            citations = []
 
         self.session_manager.add_user_message(session_id, user_msg_clean)
         self.session_manager.add_assistant_message(session_id, llm_response)
@@ -737,8 +893,9 @@ class AsterRowAgent:
             retrieved_sources=retrieved_sources,
         )
         self._record_trace(
-            session_id, user_msg_clean, "llm_synthesis", resp,
-            retrieval_results=retrieved_results, history_len=len(history)
+            session_id, user_msg_clean, route_used, resp,
+            retrieval_results=retrieved_results, history_len=len(history),
+            errors=[internal_error_diag] if internal_error_diag else None,
         )
         return resp
 
@@ -752,6 +909,7 @@ class AsterRowAgent:
         order_resp: Optional[OrderLookupResponse] = None,
         retrieval_results: Optional[List[RetrievalResult]] = None,
         history_len: int = 0,
+        errors: Optional[List[str]] = None,
     ) -> None:
         """Helper to construct trace payloads and safely dispatch to tracer."""
         try:
@@ -792,6 +950,7 @@ class AsterRowAgent:
                 handoff_required=response.handoff_required,
                 final_response=response.answer,
                 conversation_history_length=history_len,
+                errors=errors,
             )
         except Exception:
             pass  # Tracing failures must never break the customer experience

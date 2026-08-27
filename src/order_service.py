@@ -9,7 +9,7 @@ from src.models import SanitizedOrder, OrderItem, OrderLookupResponse
 def normalize_order_id(raw_id: Any) -> Optional[str]:
     """
     Normalizes harmless variations in order IDs:
-    - Extracts 4-digit order numbers from 'ORD-1007', 'ord-1007', 'ORD 1007', 'order #1007', 'order number 1007', 'order is 1007'
+    - Extracts 4-digit order numbers from 'ORD-1007', 'ord-1007', 'ORD 1007', 'order #1007', 'order number 1007', 'order is 1007', '#1007', '1007'
     - Strips surrounding whitespace and punctuation
     - Converts to uppercase canonical format 'ORD-XXXX'
     Returns normalized string or None if input is empty or invalid.
@@ -25,6 +25,11 @@ def normalize_order_id(raw_id: Any) -> Optional[str]:
     m_num = re.search(r"(?:ORD[-\s_]?|order\s+(?:number\s+)?(?:is\s+|#\s*)?)(\d{4})\b", cleaned, re.IGNORECASE)
     if m_num:
         return f"ORD-{m_num.group(1)}"
+
+    # Handle bare 4-digit number: '9999', '#9999'
+    m_bare = re.search(r"\b#?(\d{4})\b", cleaned)
+    if m_bare:
+        return f"ORD-{m_bare.group(1)}"
 
     # Strip surrounding harmless characters (e.g., #ORD-1007, "ORD-1007", (ORD-1007))
     cleaned = cleaned.strip("#.:,;()[]{}'\"` ")

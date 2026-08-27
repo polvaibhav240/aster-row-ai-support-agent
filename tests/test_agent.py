@@ -5,7 +5,7 @@ from src.agent import AsterRowAgent
 from src.kb_indexer import KnowledgeBaseService
 from src.order_service import OrderLookupService
 from src.session_manager import SessionManager
-from src.llm_client import MockLLMClient
+from src.llm_client import MockLLMClient, LLMGenerationError
 
 
 class TestAsterRowAgent(unittest.TestCase):
@@ -300,6 +300,372 @@ class TestAsterRowAgent(unittest.TestCase):
         self.assertIn("7 calendar days", resp.answer)
         self.assertTrue(resp.handoff_required)
         self.assertTrue(any("10-gift-cards-and-price-adjustments.md" in c for c in resp.citations))
+
+    # =========================================================================
+    # HARDENING TESTS: MULTI-TURN ORDER FOLLOW-UPS (ZERO LLM CALLS)
+    # =========================================================================
+
+    def test_hardening_multiturn_order_carrier_no_llm_call(self):
+        """Turn 1 lookup + Turn 2 carrier follow-up must answer from sanitized order with 0 LLM calls."""
+        session_id = "test_hard_carrier"
+        # Turn 1
+        resp1 = self.agent.handle_message("Where is ORD-1007?", session_id=session_id)
+        self.assertEqual(resp1.tool_used, "order_lookup")
+        self.assertIn("ORD-1007", resp1.answer)
+
+        # Reset LLM call count
+        self.mock_llm.call_count = 0
+
+        # Turn 2: Carrier follow-up
+        resp2 = self.agent.handle_message("What carrier is being used?", session_id=session_id)
+        self.assertEqual(self.mock_llm.call_count, 0, "Order follow-up should not call LLM")
+        self.assertEqual(resp2.tool_used, "order_lookup")
+        self.assertIn("UPS", resp2.answer)
+        self.assertIn("ORD-1007", resp2.answer)
+
+    def test_hardening_multiturn_order_tracking_number_no_llm_call(self):
+        """Turn 1 lookup + Turn 2 tracking number follow-up must answer with 0 LLM calls."""
+        session_id = "test_hard_track"
+        # Turn 1
+        self.agent.handle_message("Where is ORD-1007?", session_id=session_id)
+        self.mock_llm.call_count = 0
+
+        # Turn 2: Tracking number
+        resp2 = self.agent.handle_message("What's the tracking number?", session_id=session_id)
+        self.assertEqual(self.mock_llm.call_count, 0, "Tracking number follow-up should not call LLM")
+        self.assertEqual(resp2.tool_used, "order_lookup")
+        self.assertIn("1ZAR100700000007", resp2.answer)
+
+    def test_hardening_multiturn_order_status_no_llm_call(self):
+        """Turn 1 lookup + Turn 2 status query must answer with 0 LLM calls."""
+        session_id = "test_hard_status"
+        self.agent.handle_message("Where is ORD-1007?", session_id=session_id)
+        self.mock_llm.call_count = 0
+
+        resp2 = self.agent.handle_message("What is the current status?", session_id=session_id)
+        self.assertEqual(self.mock_llm.call_count, 0, "Status follow-up should not call LLM")
+        self.assertEqual(resp2.tool_used, "order_lookup")
+        self.assertIn("shipped", resp2.answer.lower())
+
+    def test_hardening_context_switch_from_order_to_return_policy(self):
+        """After looking up an order, asking 'What about the return policy?' must route to policy RAG."""
+        session_id = "test_hard_switch"
+        # Turn 1: Order lookup
+        resp1 = self.agent.handle_message("Where is ORD-1007?", session_id=session_id)
+        self.assertEqual(resp1.tool_used, "order_lookup")
+
+        # Turn 2: Policy question (should switch from order to return policy)
+        resp2 = self.agent.handle_message("What about the return policy?", session_id=session_id)
+        self.assertNotEqual(resp2.tool_used, "order_lookup")
+        self.assertTrue(any("01-returns-policy-current.md" in c for c in resp2.citations))
+        self.assertIn("30 calendar days", resp2.answer)
+
+    def test_hardening_lifetime_warranty_policy_routing(self):
+        """Inquiry about lifetime warranty must retrieve policy and answer clearly without guessing."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("Do you offer lifetime warranties?", session_id="test_hard_warranty")
+        self.assertIn("does not offer a lifetime warranty", resp.answer.lower())
+        self.assertIn("2 years", resp.answer)
+        self.assertIn("1 year", resp.answer)
+        self.assertTrue(any("07-warranty.md" in c for c in resp.citations))
+        self.assertEqual(self.mock_llm.call_count, 0)
+
+    # =========================================================================
+    # HARDENING TESTS: SIMULATED GEMINI FAILURES & ERROR BOUNDARIES
+    # =========================================================================
+
+    def test_hardening_simulated_gemini_429_returns_safe_message(self):
+        """Simulated 429 RESOURCE_EXHAUSTED must return a customer-safe message with handoff and NO citations."""
+        failing_mock = MockLLMClient(
+            should_fail=True,
+            failure_error=LLMGenerationError("429 RESOURCE_EXHAUSTED: Free tier quota exceeded", error_type="quota_exhausted", status_code=429)
+        )
+        agent = AsterRowAgent(
+            kb_service=self.kb_service,
+            order_service=self.order_service,
+            session_manager=self.session_manager,
+            llm_client=failing_mock,
+        )
+
+        resp = agent.handle_message("Tell me an ungrounded brand story for Aster & Row", session_id="test_429")
+        self.assertTrue(resp.handoff_required)
+        self.assertIn("temporarily unable to generate a response", resp.answer)
+        self.assertNotIn("429", resp.answer)
+        self.assertNotIn("RESOURCE_EXHAUSTED", resp.answer)
+        self.assertNotIn("quota", resp.answer.lower())
+        self.assertEqual(resp.citations, [], "LLM fallback must have zero citations")
+
+    def test_hardening_simulated_gemini_503_returns_safe_message(self):
+        """Simulated 503 UNAVAILABLE must return a customer-safe message with handoff and NO citations."""
+        failing_mock = MockLLMClient(
+            should_fail=True,
+            failure_error=LLMGenerationError("503 UNAVAILABLE: Model experiencing high demand", error_type="service_unavailable", status_code=503)
+        )
+        agent = AsterRowAgent(
+            kb_service=self.kb_service,
+            order_service=self.order_service,
+            session_manager=self.session_manager,
+            llm_client=failing_mock,
+        )
+
+        resp = agent.handle_message("Tell me an ungrounded brand story for Aster & Row", session_id="test_503")
+        self.assertTrue(resp.handoff_required)
+        self.assertIn("temporarily unable to generate a response", resp.answer)
+        self.assertNotIn("503", resp.answer)
+        self.assertNotIn("UNAVAILABLE", resp.answer)
+        self.assertEqual(resp.citations, [], "LLM fallback must have zero citations")
+
+    def test_hardening_simulated_gemini_timeout_returns_safe_message(self):
+        """Simulated TimeoutError must return a customer-safe message with handoff and NO citations."""
+        failing_mock = MockLLMClient(
+            should_fail=True,
+            failure_error=TimeoutError("Connection timed out after 30.0s")
+        )
+        agent = AsterRowAgent(
+            kb_service=self.kb_service,
+            order_service=self.order_service,
+            session_manager=self.session_manager,
+            llm_client=failing_mock,
+        )
+
+        resp = agent.handle_message("Tell me an ungrounded brand story for Aster & Row", session_id="test_timeout")
+        self.assertTrue(resp.handoff_required)
+        self.assertIn("temporarily unable to generate a response", resp.answer)
+        self.assertNotIn("TimeoutError", resp.answer)
+        self.assertNotIn("30.0s", resp.answer)
+        self.assertEqual(resp.citations, [], "LLM fallback must have zero citations")
+
+    # =========================================================================
+    # HARDENING TESTS: CONVERSATIONAL GREETINGS & BARE NUMERIC ORDER IDS
+    # =========================================================================
+
+    def test_greetings_hello_zero_llm_no_citations(self):
+        """'hello' must return deterministic greeting with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("hello", session_id="test_greet_hello")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("Hello! How can I help you", resp.answer)
+        self.assertEqual(resp.citations, [])
+        self.assertFalse(resp.handoff_required)
+
+    def test_greetings_hey_zero_llm_no_citations(self):
+        """'hey' must return deterministic greeting with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("hey", session_id="test_greet_hey")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("Hello! How can I help you", resp.answer)
+        self.assertEqual(resp.citations, [])
+        self.assertFalse(resp.handoff_required)
+
+    def test_greetings_are_you_ok_zero_llm_no_citations(self):
+        """'are you ok' must return friendly conversational reply with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("are you ok", session_id="test_greet_ok")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("doing well", resp.answer)
+        self.assertEqual(resp.citations, [])
+        self.assertFalse(resp.handoff_required)
+
+    def test_bare_numeric_order_id_9999_not_found(self):
+        """'9999' must normalize to ORD-9999, return not found, trigger handoff, and make 0 LLM calls."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("9999", session_id="test_bare_9999")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup")
+        self.assertIn("ORD-9999", resp.answer)
+        self.assertIn("not found", resp.answer.lower())
+        self.assertTrue(resp.handoff_required)
+        self.assertEqual(resp.citations, [])
+
+    def test_order_9999_not_found_unchanged(self):
+        """'order 9999' continues returning ORD-9999 not found behavior."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("order 9999", session_id="test_order_9999")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup")
+        self.assertIn("ORD-9999", resp.answer)
+        self.assertIn("not found", resp.answer.lower())
+        self.assertTrue(resp.handoff_required)
+
+    def test_bare_numeric_order_id_1007_valid_lookup(self):
+        """'1007' or '#1007' resolves directly to ORD-1007 details with 0 LLM calls."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("1007", session_id="test_bare_1007")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup")
+        self.assertIn("ORD-1007", resp.answer)
+        self.assertIn("UPS", resp.answer)
+
+    # =========================================================================
+    # TESTS: GENERIC/CONVERSATIONAL INPUTS & MALFORMED ORDER INPUTS
+    # =========================================================================
+
+    def test_conversational_ok_zero_llm_no_citations(self):
+        """'ok' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("ok", session_id="test_generic_ok")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_conversational_all_zero_llm_no_citations(self):
+        """'all' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("all", session_id="test_generic_all")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_conversational_ohh_zero_llm_no_citations(self):
+        """'ohh' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("ohh", session_id="test_generic_ohh")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_conversational_bad_guy_zero_llm_no_citations(self):
+        """'bad guy' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("bad guy", session_id="test_generic_bad")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_conversational_asdf_zero_llm_no_citations(self):
+        """'asdf' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("asdf", session_id="test_generic_asdf")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_conversational_punctuation_zero_llm_no_citations(self):
+        """'???' must return friendly response with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("???", session_id="test_generic_punct")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("here to help", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_malformed_order_54_clarification_no_citations(self):
+        """'order 54' must ask for a valid order ID with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("order 54", session_id="test_order_54")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup_missing_id")
+        self.assertIn("order ID", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_malformed_order_id_65555555_clarification_no_citations(self):
+        """'ordre id 65555555' must ask for a valid order ID with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("ordre id 65555555", session_id="test_ordre_65555555")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup_missing_id")
+        self.assertIn("order ID", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    def test_malformed_order_abc_clarification_no_citations(self):
+        """'order abc' must ask for a valid order ID with 0 LLM calls and empty citations."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("order abc", session_id="test_order_abc")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup_missing_id")
+        self.assertIn("order ID", resp.answer)
+        self.assertEqual(resp.citations, [])
+
+    # =========================================================================
+    # TESTS: PARAPHRASE GENERALIZATION AUDIT (NO EXACT STRING MATCHING)
+    # =========================================================================
+
+    def test_paraphrase_return_policy_regular_customer(self):
+        """'How many days does a regular customer have to return an item?' -> 30 calendar days, cites Doc 01."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("How many days does a regular customer have to return an item?", session_id="para_ret_1")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("30 calendar days", resp.answer)
+        self.assertTrue(any("01-returns-policy-current.md" in c for c in resp.citations))
+
+    def test_paraphrase_return_policy_send_item_back(self):
+        """'Can a normal customer send an item back after delivery?' -> 30 calendar days, cites Doc 01."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("Can a normal customer send an item back after delivery?", session_id="para_ret_2")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("30 calendar days", resp.answer)
+        self.assertTrue(any("01-returns-policy-current.md" in c for c in resp.citations))
+
+    def test_paraphrase_gift_cards_expiry_date(self):
+        """'Do your gift cards have an expiry date?' -> do not expire, cites Doc 10."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("Do your gift cards have an expiry date?", session_id="para_gc")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("do not expire", resp.answer)
+        self.assertTrue(any("10-gift-cards-and-price-adjustments.md" in c for c in resp.citations))
+
+    def test_paraphrase_warranty_coverage_bags(self):
+        """'How long is warranty coverage provided for bags?' -> 2 years for bags, cites Doc 07."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("How long is warranty coverage provided for bags?", session_id="para_war")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("2 years", resp.answer)
+        self.assertTrue(any("07-warranty.md" in c for c in resp.citations))
+
+    def test_paraphrase_international_shipping_canada_and_edmonton(self):
+        """Turn 1 Canada check + Turn 2 'Would Edmonton be included?' multi-turn follow-up."""
+        sid = "para_intl_canada"
+        # Turn 1
+        self.mock_llm.call_count = 0
+        resp1 = self.agent.handle_message("Can someone in Canada order from Aster & Row?", session_id=sid)
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("Canada", resp1.answer)
+        self.assertIn("5–9 business days", resp1.answer)
+        self.assertTrue(any("06-international-shipping.md" in c for c in resp1.citations))
+
+        # Turn 2: Follow-up on specific city
+        self.mock_llm.call_count = 0
+        resp2 = self.agent.handle_message("Would Edmonton be included?", session_id=sid)
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertIn("Canada", resp2.answer)
+        self.assertTrue(any("06-international-shipping.md" in c for c in resp2.citations))
+
+    def test_paraphrase_breeze_tumbler_dishwasher_cleaning(self):
+        """'Is the Breeze Tumbler safe to clean in a dishwasher?' -> detects conflict, cites Docs 11 & 12."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("Is the Breeze Tumbler safe to clean in a dishwasher?", session_id="para_tumbler")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertTrue(resp.handoff_required)
+        self.assertIn("conflicting guidance", resp.answer)
+        self.assertTrue(any("11-product-care.md" in c for c in resp.citations))
+        self.assertTrue(any("12-breeze-tumbler-product-card.md" in c for c in resp.citations))
+
+    def test_paraphrase_order_tracking_variations(self):
+        """'Can you track order #1007?' and 'Where is my ORD-1007 shipment?' both resolve ORD-1007."""
+        # Variation 1
+        self.mock_llm.call_count = 0
+        resp1 = self.agent.handle_message("Can you track order #1007?", session_id="para_ord_1")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp1.tool_used, "order_lookup")
+        self.assertIn("ORD-1007", resp1.answer)
+        self.assertIn("UPS", resp1.answer)
+
+        # Variation 2
+        self.mock_llm.call_count = 0
+        resp2 = self.agent.handle_message("Where is my ORD-1007 shipment?", session_id="para_ord_2")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp2.tool_used, "order_lookup")
+        self.assertIn("ORD-1007", resp2.answer)
+        self.assertIn("UPS", resp2.answer)
+
+    def test_paraphrase_combined_order_and_return_fee(self):
+        """'Can I return ORD-1007 and what is the return fee?' -> returns order info and cites return fee."""
+        self.mock_llm.call_count = 0
+        resp = self.agent.handle_message("Can I return ORD-1007 and what is the return fee?", session_id="para_ord_ret")
+        self.assertEqual(self.mock_llm.call_count, 0)
+        self.assertEqual(resp.tool_used, "order_lookup")
+        self.assertIn("ORD-1007", resp.answer)
+        self.assertIn("30 calendar days", resp.answer)
+        self.assertTrue(any("01-returns-policy-current.md" in c for c in resp.citations))
 
 
 if __name__ == "__main__":
