@@ -340,7 +340,8 @@ A short 2–4 minute walk-through demonstrates:
 5. Prompt-injection defense and privacy guard refusal.
 6. Execution of the automated evaluation suite.
 
-🎥 **Demo Video / GIF**: `[[Demo](https://drive.google.com/file/d/1QuD_KtEqoTVdKGwQsO6zl_u8nheJWVv3/view?usp=sharing)]`
+🎥 **Demo Video / GIF**: [[Demo](https://drive.google.com/file/d/1QuD_KtEqoTVdKGwQsO6zl_u8nheJWVv3/view?usp=sharing)]
+https://youtu.be/YhKbcBiOiXE
 
 ---
 
